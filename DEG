@@ -1,0 +1,84 @@
+# 1) 메타데이터 파싱 ----------------------------------------------------------
+txt <- readLines("GSE244607_series_matrix.txt")
+
+parse_soft_vector <- function(lines, key){
+  ln <- grep(paste0("^", key), lines, value=TRUE)
+  if (length(ln) == 0) return(NULL)
+  x <- strsplit(ln[1], "\t")[[1]]
+  x[-1]
+}
+
+gsm    <- parse_soft_vector(txt, "!Sample_geo_accession")
+titles <- parse_soft_vector(txt, "!Sample_title")
+
+# 처리군 추출 함수
+to_group <- function(x){
+  x <- tolower(x)
+  if (grepl("mk-801\\+glp", x) || grepl("glp.*mk-801|mk-801.*glp", x)) return("MK801_GLP1")
+  if (grepl("mk-801", x)) return("MK801")
+  if (grepl("glp-1|glp1|glp_1", x)) return("GLP1")
+  if (grepl("vehicle|saline|control", x)) return("Vehicle")
+  return(NA_character_)
+}
+
+meta <- data.frame(GSM=gsm, title=titles, stringsAsFactors=FALSE)
+meta$group <- vapply(meta$title, to_group, character(1))
+table(meta$group)  # 각 그룹 16개씩
+
+# 2) count matrix 불러오기 ---------------------------------------------------
+counts <- read.delim("GSE244607_salmon.merged.gene_counts.tsv",
+                     row.names = 1, check.names = FALSE)
+
+# gene_name 열 제거
+if ("gene_name" %in% colnames(counts)) {
+  counts$gene_name <- NULL
+}
+
+# 샘플 수 확인
+stopifnot(ncol(counts) == nrow(meta))
+
+# 3) colData 생성 ------------------------------------------------------------
+group <- factor(meta$group, levels=c("Vehicle","GLP1","MK801","MK801_GLP1"))
+colData <- data.frame(group=group, row.names=colnames(counts))
+
+# NA 그룹 제거
+keep <- !is.na(colData$group)
+counts <- counts[, keep, drop=FALSE]
+colData <- colData[keep,, drop=FALSE]
+stopifnot(ncol(counts) == nrow(colData))
+
+# 4) DESeq2 실행 -------------------------------------------------------------
+library(DESeq2)
+
+cts <- as.matrix(counts)
+storage.mode(cts) <- "integer"
+
+dds <- DESeqDataSetFromMatrix(countData = cts,
+                              colData   = colData,
+                              design    = ~ group)
+dds <- DESeq(dds)
+
+# 5) GLP1 vs Vehicle 결과 ----------------------------------------------------
+res_glp1_vs_vehicle <- results(dds, contrast=c("group","GLP1","Vehicle"))
+
+if (requireNamespace("ashr", quietly = TRUE)) {
+  res_glp1_vs_vehicle <- lfcShrink(dds,
+                                   contrast=c("group","GLP1","Vehicle"),
+                                   res=res_glp1_vs_vehicle,
+                                   type="ashr")
+}
+
+# 정렬 후 상위 확인
+head(res_glp1_vs_vehicle[order(res_glp1_vs_vehicle$padj), ])
+
+# 저장
+write.csv(as.data.frame(res_glp1_vs_vehicle),
+          "DEG_GLP1_vs_Vehicle.csv", row.names=TRUE)
+
+# 6) PCA로 군집 확인 ---------------------------------------------------------
+vsd <- vst(dds, blind=TRUE)
+pca <- prcomp(t(assay(vsd)))
+plot(pca$x[,1], pca$x[,2], pch=19, col=colData$group,
+     xlab="PC1", ylab="PC2")
+legend("topright", legend=levels(colData$group),
+       pch=19, col=1:length(levels(colData$group)))
